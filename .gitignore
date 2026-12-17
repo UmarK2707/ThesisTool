@@ -1,0 +1,19 @@
+# Personal thesis data & drafts (NEVER commit personal work)
+data/
+
+# Dependencies & build output
+node_modules/
+dist/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Logs & OS/editor artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
