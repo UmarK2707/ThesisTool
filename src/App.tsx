@@ -97,7 +97,8 @@ async function saveWorkspaceToDisk(data: WorkspaceData): Promise<boolean> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    return res.ok;
+    const ct = res.headers.get('content-type') || '';
+    return res.ok && ct.toLowerCase().includes('application/json');
   } catch {
     return false;
   }
@@ -145,7 +146,10 @@ export function App() {
     async function hydrateFromDisk() {
       try {
         const res = await fetch('/api/workspace');
-        if (!res.ok) throw new Error('API unavailable');
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.toLowerCase().includes('application/json')) {
+          throw new Error('API unavailable');
+        }
         const payload = (await res.json()) as {
           exists: boolean;
           data: WorkspaceData | null;

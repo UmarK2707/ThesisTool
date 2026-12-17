@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -13,12 +13,17 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  ThesisPdfMeta,
   ThesisSection,
   ThesisSectionStatus,
   ThesisTextData,
 } from '../../types';
 import { createId, formatShortDate, todayISO } from '../../utils';
+import {
+  deleteThesisPdf,
+  loadThesisPdf,
+  PdfStorageMode,
+  saveThesisPdf,
+} from '../../pdfStorage';
 
 interface ThesisTextViewProps {
   thesisTitle: string;
@@ -163,11 +168,33 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
   );
   const [showRequirementsPeek, setShowRequirementsPeek] = useState(true);
 
-  // PDF server state
+  // PDF storage state (local disk in dev, IndexedDB fallback on static hosting)
   const [pdfExists, setPdfExists] = useState<boolean>(false);
-  const [pdfVersion, setPdfVersion] = useState<number>(Date.now());
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [pdfStorageMode, setPdfStorageMode] = useState<PdfStorageMode>('disk');
   const [pdfUploading, setPdfUploading] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+
+  const setActivePdfUrl = (url: string | null, isObjectUrl: boolean) => {
+    if (objectUrlRef.current && objectUrlRef.current !== url) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    if (url && isObjectUrl) {
+      objectUrlRef.current = url;
+    }
+    setPdfUrl(url);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!thesisText.sections.some((s) => s.id === selectedSectionId)) {
@@ -175,25 +202,23 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
     }
   }, [thesisText.sections, selectedSectionId]);
 
-  // Check if thesis-draft.pdf exists on disk
+  // Load stored PDF metadata & URL (local disk in dev, IndexedDB on static hosting)
   useEffect(() => {
     let cancelled = false;
     async function checkPdf() {
-      try {
-        const res = await fetch('/api/thesis-pdf/meta');
-        if (!res.ok) return;
-        const payload = (await res.json()) as { exists: boolean; meta: ThesisPdfMeta | null };
-        if (!cancelled) {
-          setPdfExists(payload.exists);
-          if (payload.exists && payload.meta && !thesisText.pdfMeta) {
-            onChange({
-              ...thesisText,
-              pdfMeta: payload.meta,
-            });
-          }
-        }
-      } catch {
-        // Ignore if offline
+      const result = await loadThesisPdf();
+      if (cancelled) {
+        if (result.isObjectUrl && result.url) URL.revokeObjectURL(result.url);
+        return;
+      }
+      setPdfStorageMode(result.mode);
+      setPdfExists(result.exists);
+      setActivePdfUrl(result.url, result.isObjectUrl);
+      if (result.exists && result.meta && !thesisText.pdfMeta) {
+        onChange({
+          ...thesisText,
+          pdfMeta: result.meta,
+        });
       }
     }
     checkPdf();
@@ -265,26 +290,19 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
     setPdfError(null);
     setPdfUploading(true);
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const res = await fetch('/api/thesis-pdf', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/pdf',
-          'X-File-Name': encodeURIComponent(file.name),
-        },
-        body: arrayBuffer,
-      });
-      if (!res.ok) throw new Error('Failed to store PDF on disk');
-      const payload = (await res.json()) as { ok: boolean; meta: ThesisPdfMeta };
-      setPdfExists(true);
-      setPdfVersion(Date.now());
-      onChange({
-        ...thesisText,
-        pdfMeta: {
-          ...payload.meta,
-          notes: thesisText.pdfMeta?.notes ?? '',
-        },
-      });
+      const saved = await saveThesisPdf(file);
+      setPdfStorageMode(saved.mode);
+      setPdfExists(saved.exists);
+      setActivePdfUrl(saved.url, saved.isObjectUrl);
+      if (saved.meta) {
+        onChange({
+          ...thesisText,
+          pdfMeta: {
+            ...saved.meta,
+            notes: thesisText.pdfMeta?.notes ?? '',
+          },
+        });
+      }
     } catch (err) {
       setPdfError(err instanceof Error ? err.message : 'Upload failed');
     } finally {
@@ -295,8 +313,9 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
 
   const handleDeletePdf = async () => {
     try {
-      await fetch('/api/thesis-pdf', { method: 'DELETE' });
+      await deleteThesisPdf();
       setPdfExists(false);
+      setActivePdfUrl(null, false);
       onChange({ ...thesisText, pdfMeta: null });
     } catch {
       // Ignore
@@ -781,8 +800,14 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
                 </div>
                 <div className="text-xs text-[#8A8882] mt-0.5">
                   {pdfExists && thesisText.pdfMeta
-                    ? `${formatBytes(thesisText.pdfMeta.sizeBytes)} · Saved on disk (data/thesis-draft.pdf) · Uploaded ${formatShortDate(thesisText.pdfMeta.uploadedAt)}`
-                    : 'Upload your compiled thesis PDF — stored persistently on disk in data/thesis-draft.pdf'}
+                    ? `${formatBytes(thesisText.pdfMeta.sizeBytes)} · ${
+                        pdfStorageMode === 'disk'
+                          ? 'Saved on disk (data/thesis-draft.pdf)'
+                          : 'Saved locally in browser (IndexedDB)'
+                      } · Uploaded ${formatShortDate(thesisText.pdfMeta.uploadedAt)}`
+                    : pdfStorageMode === 'disk'
+                      ? 'Upload your compiled thesis PDF — stored persistently on disk in data/thesis-draft.pdf'
+                      : 'Upload your compiled thesis PDF — stored privately in your browser (IndexedDB)'}
                 </div>
               </div>
             </div>
@@ -805,10 +830,10 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
                 />
               </label>
 
-              {pdfExists && (
+              {pdfExists && pdfUrl && (
                 <>
                   <a
-                    href={`/api/thesis-pdf?v=${pdfVersion}`}
+                    href={pdfUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E5E3DC] bg-white text-xs font-medium text-[#4A4945] hover:text-[#1A1A18]"
@@ -860,11 +885,11 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
           )}
 
           {/* Embedded PDF Viewer */}
-          {pdfExists ? (
+          {pdfExists && pdfUrl ? (
             <div className="rounded-2xl border border-[#E7E5DF] bg-white overflow-hidden shadow-sm">
               <iframe
-                key={pdfVersion}
-                src={`/api/thesis-pdf?v=${pdfVersion}`}
+                key={pdfUrl}
+                src={pdfUrl}
                 title="Current Thesis Draft PDF"
                 className="w-full h-[74vh] min-h-[540px] border-0"
               />
@@ -876,9 +901,8 @@ export const ThesisTextView: React.FC<ThesisTextViewProps> = ({
                 Store & Preview Your Current Thesis Draft PDF
               </div>
               <p className="text-xs text-[#7A7872] max-w-md mx-auto leading-relaxed">
-                Upload your compiled LaTeX or Word PDF here. It is saved directly to{' '}
-                <code className="px-1 py-0.5 rounded bg-[#F3F2EE]">data/thesis-draft.pdf</code>{' '}
-                on disk so it stays persistent across restarts and browsers.
+                Upload your compiled LaTeX or Word PDF here. It saves directly to disk when running
+                locally, or privately in your browser&apos;s IndexedDB when hosted online.
               </p>
             </div>
           )}
